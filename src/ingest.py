@@ -36,6 +36,19 @@ WHERE orders_staging.status = 'INVALID'
 RETURNING id, (xmax = 0) AS was_inserted
 """
 
+"""
+Lists the product codes in an order that do not exist in the copy of the
+Odoo product list. The order is unpacked into one row per item and each
+code is looked up in odoo_products.
+"""
+FIND_UNKNOWN_SKUS = """
+SELECT DISTINCT item->>'sku'
+FROM jsonb_array_elements(%s::jsonb -> 'items') AS item
+LEFT JOIN odoo_products p ON p.sku = item->>'sku'
+WHERE p.sku IS NULL
+ORDER BY 1
+"""
+
 
 def connect():
     return psycopg2.connect(
@@ -48,7 +61,7 @@ def connect():
 
 
 def check_order(order):
-    # Returns a list of problems. An empty list means the order is fine.
+    # Returns a list of problems found in the structure of the order.
     problems = []
 
     if not str(order.get("customer_name") or "").strip():
@@ -72,6 +85,15 @@ def check_order(order):
     return problems
 
 
+def check_products(cur, order):
+    # Returns a problem for every product code that Odoo does not know.
+    cur.execute(FIND_UNKNOWN_SKUS, (Json(order),))
+    unknown = [row[0] for row in cur.fetchall()]
+    if unknown:
+        return [f"unknown product code: {', '.join(unknown)}"]
+    return []
+
+
 def log_event(cur, order_id, event, details=None):
     cur.execute(
         "INSERT INTO sync_log (order_id, event, details) VALUES (%s, %s, %s)",
@@ -82,6 +104,10 @@ def log_event(cur, order_id, event, details=None):
 def save_order(cur, external_id, order):
     # Returns inserted, reprocessed or duplicate.
     problems = check_order(order)
+    if not problems:
+        # Only look products up when the structure is already fine.
+        problems = check_products(cur, order)
+
     status = "INVALID" if problems else "VALID"
     message = "; ".join(problems) if problems else None
     error_type = "VALIDATION" if problems else None
@@ -111,6 +137,12 @@ def main():
     counts = {"inserted": 0, "reprocessed": 0, "duplicate": 0, "skipped": 0}
     conn = connect()
     try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM odoo_products")
+            if cur.fetchone()[0] == 0:
+                print("The product list is empty. Run src/sync_products.py first.")
+                sys.exit(1)
+
         for order in orders:
             external_id = str(order.get("external_order_id") or "").strip()
             if not external_id:

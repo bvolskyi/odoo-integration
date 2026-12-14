@@ -1,0 +1,15 @@
+[
+  {
+    "external_order_id": "ORD-2026-0007",
+    "customer_name": "Ewa Kaminska",
+    "items": [
+      { "sku": "LAP-001", "quantity": 1 },
+      { "sku": "GHOST-1", "quantity": 2 }
+    ]
+  },
+  {
+    "external_order_id": "ORD-2026-0008",
+    "customer_name": "Ewa Kaminska",
+    "items": [{ "sku": "KEY-001", "quantity": 1 }]
+  }
+]
