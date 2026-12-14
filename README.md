@@ -4,8 +4,7 @@ Integration layer that loads external JSON orders into a PostgreSQL staging
 database and synchronizes them with Odoo 20 Community via the JSON-2 API.
 Engineering project.
 
-**Status:** in progress. Environment, staging schema and API read access are
-verified. Staging ingestion and `sale.order` creation are in development.
+**Status:** working prototype. Orders are loaded from JSON, validated, stored in staging and sent to Odoo as draft quotations. Network errors are retried and every step is written to an event log. Automated tests, reporting views and automatic polling are planned.
 
 ## Data flow
 
