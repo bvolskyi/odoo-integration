@@ -1,6 +1,7 @@
 """
 Reads orders from a JSON file, checks them, and saves them in the staging
-database. Good orders get the status VALID, bad ones get INVALID with a short
+database. Good orders get the status VALID and are also copied into the
+customers, orders and order_lines tables. Bad ones get INVALID with a short
 reason. Running it again never creates duplicates.
 """
 
@@ -13,8 +14,6 @@ from dotenv import load_dotenv
 from psycopg2.extras import Json
 
 load_dotenv()
-
-INPUT_FILE = sys.argv[1] if len(sys.argv) > 1 else "data/sample_order.json"
 
 """
 A new order is inserted. An existing order is only updated when it was
@@ -49,6 +48,25 @@ WHERE p.sku IS NULL
 ORDER BY 1
 """
 
+# The do nothing update is only there so RETURNING also works for existing customers.
+SAVE_CUSTOMER = """
+INSERT INTO customers (name) VALUES (%s)
+ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name
+RETURNING id
+"""
+
+SAVE_VALIDATED_ORDER = """
+INSERT INTO orders (staging_order_id, external_order_id, customer_id)
+VALUES (%s, %s, %s)
+ON CONFLICT (staging_order_id) DO NOTHING
+RETURNING id
+"""
+
+SAVE_LINE = """
+INSERT INTO order_lines (order_id, line_number, sku, quantity)
+VALUES (%s, %s, %s, %s)
+"""
+
 
 def connect():
     return psycopg2.connect(
@@ -64,8 +82,11 @@ def check_order(order):
     # Returns a list of problems found in the structure of the order.
     problems = []
 
-    if not str(order.get("customer_name") or "").strip():
+    name = str(order.get("customer_name") or "").strip()
+    if not name:
         problems.append("customer name is empty")
+    elif len(name) > 200:
+        problems.append("customer name is too long")
 
     items = order.get("items")
     if not isinstance(items, list) or not items:
@@ -76,8 +97,11 @@ def check_order(order):
         if not isinstance(item, dict):
             problems.append(f"item {number} is not an object")
             continue
-        if not str(item.get("sku") or "").strip():
+        sku = str(item.get("sku") or "").strip()
+        if not sku:
             problems.append(f"item {number} has no product code")
+        elif len(sku) > 100:
+            problems.append(f"item {number} has a product code that is too long")
         quantity = item.get("quantity")
         if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity <= 0:
             problems.append(f"item {number} has an invalid quantity")
@@ -99,6 +123,22 @@ def log_event(cur, order_id, event, details=None):
         "INSERT INTO sync_log (order_id, event, details) VALUES (%s, %s, %s)",
         (order_id, event, Json(details) if details else None),
     )
+
+
+def save_validated(cur, staging_id, external_id, order):
+    # Copies a valid order into the customers, orders and order_lines tables.
+    cur.execute(SAVE_CUSTOMER, (str(order["customer_name"]).strip(),))
+    customer_id = cur.fetchone()[0]
+
+    cur.execute(SAVE_VALIDATED_ORDER, (staging_id, external_id, customer_id))
+    row = cur.fetchone()
+    if row is None:
+        # The order was already copied before.
+        return
+
+    for number, item in enumerate(order["items"], start=1):
+        cur.execute(SAVE_LINE,
+                    (row[0], number, str(item["sku"]).strip(), item["quantity"]))
 
 
 def save_order(cur, external_id, order):
@@ -125,14 +165,24 @@ def save_order(cur, external_id, order):
         return "duplicate"
 
     order_id, was_inserted = row
+    if status == "VALID":
+        save_validated(cur, order_id, external_id, order)
+
     prefix = "INGESTED_" if was_inserted else "REPROCESSED_"
     log_event(cur, order_id, prefix + status, {"problems": problems})
     return "inserted" if was_inserted else "reprocessed"
 
 
-def main():
-    with open(INPUT_FILE, encoding="utf-8") as f:
+def ingest_file(path):
+    """
+    Loads one JSON file. Returns the number of orders in the file and a
+    dictionary with the counts. Raises ValueError when the file is not a list
+    of orders and RuntimeError when the product list has not been copied yet.
+    """
+    with open(path, encoding="utf-8") as f:
         orders = json.load(f)
+    if not isinstance(orders, list):
+        raise ValueError("the file must contain a list of orders")
 
     counts = {"inserted": 0, "reprocessed": 0, "duplicate": 0, "skipped": 0}
     conn = connect()
@@ -140,13 +190,14 @@ def main():
         with conn.cursor() as cur:
             cur.execute("SELECT COUNT(*) FROM odoo_products")
             if cur.fetchone()[0] == 0:
-                print("The product list is empty. Run src/sync_products.py first.")
-                sys.exit(1)
+                raise RuntimeError(
+                    "The product list is empty. Run src/sync_products.py first.")
 
         for order in orders:
-            external_id = str(order.get("external_order_id") or "").strip()
-            if not external_id:
-                print("Skipping an order that has no order id")
+            external_id = ""
+            if isinstance(order, dict):
+                external_id = str(order.get("external_order_id") or "").strip()
+            if not external_id or len(external_id) > 100:
                 counts["skipped"] += 1
                 continue
             with conn.cursor() as cur:
@@ -155,11 +206,22 @@ def main():
     finally:
         conn.close()
 
-    print(f"Read {len(orders)} orders from {INPUT_FILE}")
+    return len(orders), counts
+
+
+def main():
+    path = sys.argv[1] if len(sys.argv) > 1 else "data/sample_order.json"
+    try:
+        total, counts = ingest_file(path)
+    except RuntimeError as exc:
+        print(exc)
+        sys.exit(1)
+
+    print(f"Read {total} orders from {path}")
     print(f"New: {counts['inserted']}")
     print(f"Loaded again after being invalid: {counts['reprocessed']}")
     print(f"Duplicates skipped: {counts['duplicate']}")
-    print(f"Skipped without an id: {counts['skipped']}")
+    print(f"Skipped without a usable id: {counts['skipped']}")
 
 
 if __name__ == "__main__":

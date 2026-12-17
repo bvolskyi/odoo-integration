@@ -1,5 +1,6 @@
 """
 Sends valid orders from the staging database to Odoo.
+The order is built from the validated tables, not from the raw JSON.
 Each order is handled in its own transaction. The result is saved in the
 staging table and in the event log, so we always know what happened.
 """
@@ -20,19 +21,30 @@ MAX_RETRIES = 3
 
 """
 Takes one order that is ready to send. Orders that failed only because of a
-network problem are picked up again, until they run out of attempts. Rows that
-another worker is already handling are skipped, and orders we have already
-tried during this run are left out so we do not loop forever.
+network problem are picked up again after a delay, until they run out of
+attempts. Rows that another worker is already handling are skipped, and orders
+we have already tried during this run are left out so we do not loop forever.
 """
 PICK_ORDER = """
-SELECT id, external_order_id, payload
+SELECT id, external_order_id
 FROM orders_staging
 WHERE (status = 'VALID'
-       OR (status = 'FAILED' AND last_error_type = 'NETWORK' AND retry_count < %s))
+       OR (status = 'FAILED' AND last_error_type = 'NETWORK'
+           AND retry_count < %s
+           AND updated_at <= CURRENT_TIMESTAMP - make_interval(secs => %s)))
   AND id <> ALL(%s::int[])
 ORDER BY id
 LIMIT 1
 FOR UPDATE SKIP LOCKED
+"""
+
+LOAD_ORDER = """
+SELECT c.name, l.sku, l.quantity
+FROM orders o
+JOIN customers c ON c.id = o.customer_id
+JOIN order_lines l ON l.order_id = o.id
+WHERE o.staging_order_id = %s
+ORDER BY l.line_number
 """
 
 MARK_SENT = """
@@ -65,6 +77,19 @@ def log_event(cur, order_id, event, details=None):
         "INSERT INTO sync_log (order_id, event, details) VALUES (%s, %s, %s)",
         (order_id, event, Json(details) if details else None),
     )
+
+
+def load_order(cur, staging_id, external_id):
+    # Builds the order from the validated tables.
+    cur.execute(LOAD_ORDER, (staging_id,))
+    rows = cur.fetchall()
+    if not rows:
+        raise ValueError("no validated data found for this order")
+    return {
+        "external_order_id": external_id,
+        "customer_name": rows[0][0],
+        "items": [{"sku": row[1], "quantity": row[2]} for row in rows],
+    }
 
 
 def classify(exc):
@@ -108,19 +133,20 @@ def record_failure(cur, order_id, external_id, exc):
     return "failed"
 
 
-def process_next(conn, done_ids):
+def process_next(conn, done_ids, retry_delay):
     # Returns what happened to the order, or None when there is nothing left.
     with conn:
         with conn.cursor() as cur:
-            cur.execute(PICK_ORDER, (MAX_RETRIES, done_ids))
+            cur.execute(PICK_ORDER, (MAX_RETRIES, retry_delay, done_ids))
             row = cur.fetchone()
             if row is None:
                 return None
-            order_id, external_id, payload = row
+            order_id, external_id = row
             done_ids.append(order_id)
 
             try:
-                odoo_order_id, created = create_order(payload)
+                order = load_order(cur, order_id, external_id)
+                odoo_order_id, created = create_order(order)
             except Exception as exc:
                 return record_failure(cur, order_id, external_id, exc)
 
@@ -131,22 +157,34 @@ def process_next(conn, done_ids):
             return "sent" if created else "already_in_odoo"
 
 
-def main():
+def run_sync(retry_delay=0):
+    """
+    Sends everything that is ready. Returns the counts and a flag that is True
+    when Odoo refused the API key and the run was stopped.
+    retry_delay is the number of seconds a failed order waits before a retry.
+    """
     counts = {"sent": 0, "already_in_odoo": 0, "failed": 0}
     done_ids = []
+    stopped = False
     conn = connect()
     try:
         while True:
-            result = process_next(conn, done_ids)
+            result = process_next(conn, done_ids, retry_delay)
             if result is None:
                 break
             if result == "auth":
-                print("Stopped: Odoo refused the API key. Check the key in .env.")
+                stopped = True
                 break
             counts[result] += 1
     finally:
         conn.close()
+    return counts, stopped
 
+
+def main():
+    counts, stopped = run_sync()
+    if stopped:
+        print("Stopped: Odoo refused the API key. Check the key in .env.")
     print(f"Created in Odoo: {counts['sent']}")
     print(f"Already in Odoo: {counts['already_in_odoo']}")
     print(f"Failed: {counts['failed']}")

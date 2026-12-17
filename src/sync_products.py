@@ -32,11 +32,14 @@ def connect():
     )
 
 
-def main():
+def refresh_products():
+    # Returns how many products were copied and how many were removed.
     # Only products that have a reference code can be matched.
     rows = call("product.product", "search_read",
                 domain=[["default_code", "!=", False]],
                 fields=["id", "default_code", "name"])
+    if not rows:
+        raise RuntimeError("Odoo returned no products, the old copy was kept.")
 
     conn = connect()
     try:
@@ -52,8 +55,12 @@ def main():
                 removed = cur.rowcount
     finally:
         conn.close()
+    return len(rows), removed
 
-    print(f"Products copied from Odoo: {len(rows)}")
+
+def main():
+    copied, removed = refresh_products()
+    print(f"Products copied from Odoo: {copied}")
     print(f"Products removed because they are gone from Odoo: {removed}")
 
 
