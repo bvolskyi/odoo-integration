@@ -75,8 +75,9 @@ def create_order(order):
     if existing:
         return existing[0]["id"], False
 
-    partner_id = find_or_create_partner(order["customer_name"])
+    # Check the products first so a bad order does not leave a new customer behind.
     mapping = map_skus([item["sku"] for item in order["items"]])
+    partner_id = find_or_create_partner(order["customer_name"])
     lines = [
         [0, 0, {"product_id": mapping[item["sku"]],
                 "product_uom_qty": item["quantity"]}]

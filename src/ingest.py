@@ -41,9 +41,9 @@ Odoo product list. The order is unpacked into one row per item and each
 code is looked up in odoo_products.
 """
 FIND_UNKNOWN_SKUS = """
-SELECT DISTINCT item->>'sku'
+SELECT DISTINCT trim(item->>'sku')
 FROM jsonb_array_elements(%s::jsonb -> 'items') AS item
-LEFT JOIN odoo_products p ON p.sku = item->>'sku'
+LEFT JOIN odoo_products p ON p.sku = trim(item->>'sku')
 WHERE p.sku IS NULL
 ORDER BY 1
 """
