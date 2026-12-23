@@ -35,7 +35,7 @@ Odoo 20 (res.partner, sale.order)
 ```bash
 python3 -m venv venv && source venv/bin/activate
 pip install requests python-dotenv psycopg2-binary
-python src/test_odoo_connection.py
+python src/check_odoo_connection.py
 ```
 
 ## Usage
